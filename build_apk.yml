@@ -1,0 +1,290 @@
+name: Build APK Single
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/callsniffer
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle.kts << 'EOF'
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+rootProject.name = "CallSniffer"
+include(":app")
+EOF
+
+          cat > build.gradle.kts << 'EOF'
+plugins {
+    id("com.android.application") version "8.2.0" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.20" apply false
+}
+EOF
+
+          cat > gradle.properties << 'EOF'
+org.gradle.jvmargs=-Xmx2048m
+android.useAndroidX=true
+kotlin.code.style=official
+EOF
+
+          cat > app/build.gradle.kts << 'EOF'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+android {
+    namespace = "com.callsniffer"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.callsniffer"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+dependencies {
+    implementation("androidx.core:core-ktx:1.12.0")
+    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("com.google.android.material:material:1.11.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+}
+EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:allowBackup="false" android:label="Call Sniffer" android:theme="@android:style/Theme.Material.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".SnifferService" android:exported="false" android:permission="android.permission.BIND_VPN_SERVICE" android:foregroundServiceType="specialUse">
+            <intent-filter><action android:name="android.net.VpnService"/></intent-filter>
+            <meta-data android:name="android.app.foregroundServiceType" android:value="specialUse"/>
+        </service>
+    </application>
+</manifest>
+EOF
+
+          cat > app/src/main/java/com/callsniffer/PeerStore.kt << 'EOF'
+package com.callsniffer
+import java.util.concurrent.CopyOnWriteArrayList
+data class Peer(val ip: String, val port: Int, val protocol: String, val flow: String, val timestamp: Long)
+object PeerStore {
+    private val peers = CopyOnWriteArrayList<Peer>()
+    private val seen = HashSet<String>()
+    private val listeners = CopyOnWriteArrayList<(Peer) -> Unit>()
+    fun add(peer: Peer) {
+        val key = "${peer.ip}:${peer.port}:${peer.protocol}"
+        if (seen.add(key)) { peers.add(peer); listeners.forEach { it(peer) } }
+    }
+    fun all(): List<Peer> = peers.toList()
+    fun addListener(l: (Peer) -> Unit) { listeners.add(l) }
+}
+EOF
+
+          cat > app/src/main/java/com/callsniffer/PacketAnalyzer.kt << 'EOF'
+package com.callsniffer
+import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+object PacketAnalyzer {
+    private val SIP_IP_RE = Regex("""c=IN IP4 (\d{1,3}(?:\.\d{1,3}){3})""")
+    private val SIP_HDR_RE = Regex("""(?:From|To|Contact|Via):[^\r\n]*?(?:sip:|@)(\d{1,3}(?:\.\d{1,3}){3})""")
+    fun analyze(packet: ByteArray, length: Int) {
+        if (length < 20) return
+        if (((packet[0].toInt() ushr 4) and 0x0F) != 4) return
+        val ihl = (packet[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || length < ihl) return
+        val proto = packet[9].toInt() and 0xFF
+        val srcIp = ipStr(packet, 12)
+        val dstIp = ipStr(packet, 16)
+        when (proto) {
+            17 -> analyzeUdp(packet, ihl, length - ihl, srcIp, dstIp)
+            6 -> analyzeTcp(packet, ihl, length - ihl, srcIp, dstIp)
+        }
+    }
+    private fun analyzeUdp(p: ByteArray, off: Int, len: Int, srcIp: String, dstIp: String) {
+        if (len < 8) return
+        val sport = ((p[off].toInt() and 0xFF) shl 8) or (p[off+1].toInt() and 0xFF)
+        val dport = ((p[off+2].toInt() and 0xFF) shl 8) or (p[off+3].toInt() and 0xFF)
+        val ulen = ((p[off+4].toInt() and 0xFF) shl 8) or (p[off+5].toInt() and 0xFF)
+        val dlen = (ulen - 8).coerceAtMost(len - 8)
+        if (dlen <= 0) return
+        val payload = p.copyOfRange(off+8, off+8+dlen)
+        parseStun(payload)?.forEach { (ip, port) -> PeerStore.add(Peer(ip, port, "STUN", "$srcIp->$dstIp", System.currentTimeMillis())) }
+        if (sport in 5060..5062 || dport in 5060..5062) extractSip(payload).forEach { ip -> PeerStore.add(Peer(ip, dport, "SIP", "$srcIp->$dstIp", System.currentTimeMillis())) }
+        if (isRtp(payload) && (sport in 10000..60000 || dport in 10000..60000)) {
+            val ssrc = ByteBuffer.wrap(payload, 8, 4).order(ByteOrder.BIG_ENDIAN).int
+            PeerStore.add(Peer(dstIp, dport, "RTP", "$srcIp:$sport->$dstIp:$dport ssrc=${"%08x".format(ssrc)}", System.currentTimeMillis()))
+        }
+    }
+    private fun analyzeTcp(p: ByteArray, off: Int, len: Int, srcIp: String, dstIp: String) {
+        if (len < 20) return
+        val sport = ((p[off].toInt() and 0xFF) shl 8) or (p[off+1].toInt() and 0xFF)
+        val dport = ((p[off+2].toInt() and 0xFF) shl 8) or (p[off+3].toInt() and 0xFF)
+        val doff = ((p[off+12].toInt() ushr 4) and 0x0F) * 4
+        if (doff < 20 || len <= doff) return
+        val payload = p.copyOfRange(off+doff, off+len)
+        if (sport in 5060..5062 || dport in 5060..5062) extractSip(payload).forEach { ip -> PeerStore.add(Peer(ip, dport, "SIP/TCP", "$srcIp->$dstIp", System.currentTimeMillis())) }
+    }
+    private fun parseStun(p: ByteArray): List<Pair<String,Int>>? {
+        if (p.size < 20) return null
+        if (p[4] != 0x21.toByte() || p[5] != 0x12.toByte() || p[6] != 0xA4.toByte() || p[7] != 0x42.toByte()) return null
+        val msgLen = ((p[2].toInt() and 0xFF) shl 8) or (p[3].toInt() and 0xFF)
+        var pos = 20; val end = minOf(p.size, 20 + msgLen)
+        val out = ArrayList<Pair<String,Int>>()
+        while (pos + 4 <= end) {
+            val at = ((p[pos].toInt() and 0xFF) shl 8) or (p[pos+1].toInt() and 0xFF)
+            val al = ((p[pos+2].toInt() and 0xFF) shl 8) or (p[pos+3].toInt() and 0xFF)
+            val vs = pos + 4
+            if (vs + al > p.size) break
+            if ((at == 0x0020 || at == 0x0001) && al >= 8) {
+                val family = p[vs+1].toInt() and 0xFF
+                var port = ((p[vs+2].toInt() and 0xFF) shl 8) or (p[vs+3].toInt() and 0xFF)
+                if (family == 0x01) {
+                    var ipInt = ByteBuffer.wrap(p, vs+4, 4).order(ByteOrder.BIG_ENDIAN).int
+                    if (at == 0x0020) { ipInt = ipInt xor 0x2112A442; port = port xor 0x2112 }
+                    val ip = InetAddress.getByAddress(ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(ipInt).array()).hostAddress
+                    if (ip != null) out.add(ip to port)
+                }
+            }
+            pos = vs + ((al + 3) and 3.inv())
+        }
+        return out.ifEmpty { null }
+    }
+    private fun extractSip(payload: ByteArray): Set<String> {
+        val text = String(payload, Charsets.ISO_8859_1)
+        if (!text.contains("sip:", true) && !text.startsWith("INVITE") && !text.startsWith("SIP/2.0")) return emptySet()
+        val out = HashSet<String>()
+        SIP_IP_RE.findAll(text).forEach { out.add(it.groupValues[1]) }
+        SIP_HDR_RE.findAll(text).forEach { out.add(it.groupValues[1]) }
+        return out
+    }
+    private fun isRtp(p: ByteArray) = p.size >= 12 && ((p[0].toInt() ushr 6) and 3) == 2
+    private fun ipStr(p: ByteArray, off: Int) = "${p[off].toInt() and 0xFF}.${p[off+1].toInt() and 0xFF}.${p[off+2].toInt() and 0xFF}.${p[off+3].toInt() and 0xFF}"
+}
+EOF
+
+          cat > app/src/main/java/com/callsniffer/SnifferService.kt << 'EOF'
+package com.callsniffer
+import android.app.*
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import kotlinx.coroutines.*
+import java.io.FileInputStream
+import java.io.FileOutputStream
+class SnifferService : VpnService() {
+    private var vpn: ParcelFileDescriptor? = null
+    private var job: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    companion object { const val CH = "sniffer"; const val NID = 1001; var isRunning = false }
+    override fun onCreate() { super.onCreate(); if (Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CH, "Call Sniffer", NotificationManager.IMPORTANCE_LOW)) }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "STOP") { stop(); return START_NOT_STICKY }
+        if (vpn == null) start()
+        return START_STICKY
+    }
+    private fun buildNotif(): Notification {
+        val stop = PendingIntent.getService(this, 0, Intent(this, SnifferService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Builder(this, CH).setContentTitle("Call Sniffer").setContentText("Running...").setSmallIcon(android.R.drawable.ic_menu_view).setOngoing(true).addAction(0, "Stop", stop).build()
+    }
+    private fun start() {
+        val b = Builder(); b.setSession("CallSniffer"); b.addAddress("10.0.0.2", 32); b.addRoute("0.0.0.0", 0); b.setMtu(1500)
+        try { b.addDisallowedApplication(packageName) } catch (_: Exception) {}
+        vpn = b.establish(); val fd = vpn?.fileDescriptor ?: return
+        isRunning = true; startForeground(NID, buildNotif())
+        job = scope.launch {
+            val input = FileInputStream(fd); val buf = ByteArray(32767)
+            while (isActive) {
+                val n = try { input.read(buf) } catch (_: Exception) { break }
+                if (n <= 0) continue
+                try { PacketAnalyzer.analyze(buf, n) } catch (_: Exception) {}
+            }
+            input.close()
+        }
+    }
+    private fun stop() { isRunning = false; job?.cancel(); scope.cancel(); try { vpn?.close() } catch (_: Exception) {}; vpn = null; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+    override fun onDestroy() { stop(); super.onDestroy() }
+}
+EOF
+
+          cat > app/src/main/java/com/callsniffer/MainActivity.kt << 'EOF'
+package com.callsniffer
+import android.Manifest
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.view.*
+import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+class MainActivity : AppCompatActivity() {
+    private lateinit var adapter: PeerAdapter
+    private lateinit var toggleBtn: Button
+    private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> if (r.resultCode == RESULT_OK) startVpn() }
+    private val notif = registerForActivityResult(ActivityResultContracts.RequestPermission()) { prepareVpn() }
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        val ll = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
+        toggleBtn = Button(this).apply { text = "Start VPN"; setOnClickListener {
+            if (SnifferService.isRunning) { startService(Intent(this@MainActivity, SnifferService::class.java).setAction("STOP")); text = "Start VPN" }
+            else if (Build.VERSION.SDK_INT >= 33) notif.launch(Manifest.permission.POST_NOTIFICATIONS) else prepareVpn()
+        } }
+        val rv = RecyclerView(this).apply { layoutManager = LinearLayoutManager(this@MainActivity) }
+        adapter = PeerAdapter(); rv.adapter = adapter
+        PeerStore.addListener { runOnUiThread { adapter.notifyDataSetChanged() } }
+        ll.addView(toggleBtn, LinearLayout.LayoutParams(-1, -2)); ll.addView(rv, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(ll)
+    }
+    private fun prepareVpn() { val i = VpnService.prepare(this); if (i != null) consent.launch(i) else startVpn() }
+    private fun startVpn() { startForegroundService(Intent(this, SnifferService::class.java)); toggleBtn.text = "Stop VPN" }
+}
+class PeerAdapter : RecyclerView.Adapter<PeerAdapter.VH>() {
+    class VH(v: TextView) : RecyclerView.ViewHolder(v)
+    override fun onCreateViewHolder(p: ViewGroup, t: Int): VH = VH(TextView(p.context).apply { setPadding(16, 16, 16, 16); textSize = 14f })
+    override fun onBindViewHolder(h: VH, pos: Int) { val peer = PeerStore.all()[pos]; (h.itemView as TextView).text = "${peer.protocol} | ${peer.ip}:${peer.port}\n${peer.flow}" }
+    override fun getItemCount() = PeerStore.all().size
+}
+EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with: { distribution: 'temurin', java-version: '17' }
+
+      - name: Build APK
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-8.2-bin.zip
+          unzip -q gradle-8.2-bin.zip
+          ./gradle-8.2/bin/gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
